@@ -17,11 +17,25 @@ class YieldsContainer:
 
 @dataclass
 class CurveRates:
-    """Container for curve stripping results"""
+    """Container for curve stripping results.
+
+    ``discount_factors_raw`` holds the discount factors before the
+    no-static-arbitrage (isotonic) projection, when one was applied;
+    ``None`` means no projection step (e.g. bootstrap at its own pillars).
+    """
     maturities: np.ndarray
     spot_rates: np.ndarray
     discount_factors: np.ndarray
     forward_rates: Optional[np.ndarray] = None
+    discount_factors_raw: Optional[np.ndarray] = None
+
+    @property
+    def n_arbitrage_violations(self) -> int:
+        """Number of discount factors changed by the no-arbitrage projection."""
+        if self.discount_factors_raw is None:
+            return 0
+        return int(np.sum(np.round(self.discount_factors_raw, 12)
+                          != np.round(self.discount_factors, 12)))
 
 @dataclass
 class RegressionDiagnostics:

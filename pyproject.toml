@@ -1,6 +1,6 @@
 [project]
 name = "yieldcurveml"
-version = "0.5.0"
+version = "0.6.0"
 description = "Model-agnostic Machine Learning discount curve calibration, interpolation and extrapolation"
 readme = "README.md"
 authors = [

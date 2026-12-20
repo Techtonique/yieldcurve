@@ -14,7 +14,7 @@ from sklearn.metrics import (
     max_error
 )
 from ..utils.utils import swap_cashflows_matrix, enforce_no_static_arbitrage
-from ..utils.kernels import generate_kernel
+from ..utils.kernels import generate_kernel, smith_wilson_kernel
 from .bootstrapcurve import RateCurveBootstrapper
 from tabulate import tabulate
 from scipy.optimize import newton
@@ -39,6 +39,17 @@ class CurveStripper(BaseEstimator, RegressorMixin):
         Type of kernel to use if type_regressors is "kernel"
     interpolation : str, default='linear'
         Interpolation method for bootstrap
+    exact_repricing : bool, default=False
+        If True, the curve produced by the estimator is used as a prior mu(t)
+        and corrected so that C @ p = V holds exactly (up to repricing_lambda):
+            p(t) = mu(t) + mu(t) * sum_j W(t, u_j) mu(u_j) (C^T zeta)_j
+        with W the Wilson kernel and zeta = (C K C^T + lambda I)^{-1} (V - C mu).
+        This is Smith-Wilson with the ML curve in place of the flat UFR curve,
+        so beyond the last cash flow the forward curve reverts to the ML forward.
+    repricing_alpha : float, default=0.1
+        Convergence speed of the Wilson kernel used for the correction.
+    repricing_lambda : float, default=1e-10
+        Ridge term on the correction system (0 = exact interpolation).
     **kwargs : dict
         Additional parameters for kernel generation
     """
@@ -50,6 +61,9 @@ class CurveStripper(BaseEstimator, RegressorMixin):
         type_regressors: Optional[Literal["laguerre", "cubic", "kernel"]] = None,
         kernel_type: Optional[Literal['matern', 'rbf', 'rationalquadratic', 'smithwilson']] = None,
         interpolation: Literal['linear', 'cubic'] = 'linear',
+        exact_repricing: bool = False,
+        repricing_alpha: float = 0.1,
+        repricing_lambda: float = 1e-10,
         **kwargs
     ):
         self.estimator = estimator
@@ -58,6 +72,10 @@ class CurveStripper(BaseEstimator, RegressorMixin):
         self.type_regressors = type_regressors
         self.kernel_type = kernel_type
         self.interpolation = interpolation
+        self.exact_repricing = exact_repricing
+        self.repricing_alpha = repricing_alpha
+        self.repricing_lambda = repricing_lambda
+        self.repricing_weights_ = None
         self.cashflow_dates_ = None
         
         # Validate configuration
@@ -198,10 +216,47 @@ class CurveStripper(BaseEstimator, RegressorMixin):
                 # Fit the provided estimator
                 self.estimator.fit(X_train, y_train)
         
+        self.repricing_weights_ = None
+        if self.exact_repricing and self.estimator is not None:
+            self._fit_repricing_correction()
+
         # Calculate initial rates for all methods
         if self.curve_rates_ is None:
-            self.curve_rates_ = self._calculate_rates(self.maturities)
+            self.curve_rates_ = self.predict(np.asarray(self.maturities, dtype=float))
         return self
+
+    def _fit_repricing_correction(self, V: Optional[np.ndarray] = None) -> None:
+        """Solve for the Smith-Wilson-type correction that makes C @ p = V hold."""
+        C = self.cashflows_.cashflow_matrix
+        u = np.asarray(self.cashflow_dates_, dtype=float)
+        V = np.ones(C.shape[0]) if V is None else np.asarray(V, dtype=float)
+        mu_u = self._predict_prior(u).discount_factors
+        W0 = smith_wilson_kernel(u, u, alpha=self.repricing_alpha, ufr=None)
+        K = mu_u[:, None] * W0 * mu_u[None, :]
+        A = C @ K @ C.T
+        A = (A + A.T) / 2 + self.repricing_lambda * np.trace(A) / len(A) * np.eye(len(A))
+        zeta = np.linalg.solve(A, V - C @ mu_u)
+        self._repricing_mu_u = mu_u
+        self.repricing_weights_ = C.T @ zeta
+
+    def _apply_repricing_correction(self, maturities: np.ndarray, prior: CurveRates) -> CurveRates:
+        u = np.asarray(self.cashflow_dates_, dtype=float)
+        W0 = smith_wilson_kernel(maturities, u, alpha=self.repricing_alpha, ufr=None)
+        mu_t = prior.discount_factors
+        df = mu_t * (1.0 + W0 @ (self._repricing_mu_u * self.repricing_weights_))
+        df_raw = df.copy()
+        if np.any(df <= 0):
+            warnings.warn("Repricing correction produced non-positive discount factors; "
+                          "try a larger repricing_alpha or repricing_lambda.")
+            df = np.maximum(df, 1e-12)
+        df = enforce_no_static_arbitrage(maturities, df)
+        return CurveRates(
+            maturities=maturities,
+            spot_rates=-np.log(df) / maturities,
+            forward_rates=self._calculate_forward_rates(maturities, df),
+            discount_factors=df,
+            discount_factors_raw=df_raw,
+        )
     
     def _calculate_rates(self, maturities: np.ndarray, X: Optional[np.ndarray] = None) -> CurveRates:
         """Calculate spot rates, forward rates, and discount factors."""
@@ -229,6 +284,7 @@ class CurveStripper(BaseEstimator, RegressorMixin):
                 else:
                     discount_factors = K_interp @ self.coef_  
 
+                discount_factors_raw = np.asarray(discount_factors, dtype=float).copy()
                 discount_factors = enforce_no_static_arbitrage(maturities, discount_factors)
 
             else:
@@ -244,6 +300,7 @@ class CurveStripper(BaseEstimator, RegressorMixin):
                     )
                 spot_rates = self.estimator.predict(X)
                 discount_factors = np.exp(-maturities * spot_rates)
+                discount_factors_raw = discount_factors.copy()
                 discount_factors = enforce_no_static_arbitrage(maturities, discount_factors)
                 spot_rates = -np.log(discount_factors)/maturities
                 
@@ -254,7 +311,8 @@ class CurveStripper(BaseEstimator, RegressorMixin):
                     maturities=maturities,
                     spot_rates=spot_rates,
                     forward_rates=forward_rates,
-                    discount_factors=discount_factors
+                    discount_factors=discount_factors,
+                    discount_factors_raw=discount_factors_raw
                 )
         else:
             # Basis regression methods (laguerre/cubic)
@@ -267,6 +325,7 @@ class CurveStripper(BaseEstimator, RegressorMixin):
                 
             spot_rates = self.estimator.predict(X)
             discount_factors = np.exp(-maturities * spot_rates)
+            discount_factors_raw = discount_factors.copy()
             discount_factors = enforce_no_static_arbitrage(maturities, discount_factors)
             spot_rates = -np.log(discount_factors)/maturities
     
@@ -281,7 +340,8 @@ class CurveStripper(BaseEstimator, RegressorMixin):
             maturities=maturities,
             spot_rates=spot_rates,
             forward_rates=forward_rates,
-            discount_factors=discount_factors
+            discount_factors=discount_factors,
+            discount_factors_raw=discount_factors_raw
         )
 
     def _calculate_forward_rates(self, maturities: np.ndarray, discount_factors: np.ndarray) -> np.ndarray:
@@ -314,19 +374,29 @@ class CurveStripper(BaseEstimator, RegressorMixin):
         
         # Calculate discount factors and forward rates
         discount_factors = np.exp(-maturities * spot_rates)
+        discount_factors_raw = discount_factors.copy()
         discount_factors = enforce_no_static_arbitrage(maturities, discount_factors)
         forward_rates = self._calculate_forward_rates(maturities, discount_factors)
-        
+
         return CurveRates(
             maturities=maturities,
             spot_rates=spot_rates,
             forward_rates=forward_rates,
-            discount_factors=discount_factors
+            discount_factors=discount_factors,
+            discount_factors_raw=discount_factors_raw
         )
     
     def predict(self, maturities: np.ndarray) -> CurveRates:
         """Predict rates for given maturities."""
         check_is_fitted(self)
+        maturities = np.asarray(maturities, dtype=float).reshape(-1)
+        prior = self._predict_prior(maturities)
+        if self.repricing_weights_ is None:
+            return prior
+        return self._apply_repricing_correction(maturities, prior)
+
+    def _predict_prior(self, maturities: np.ndarray) -> CurveRates:
+        """Curve implied by the estimator alone (no repricing correction)."""
         # Ensure maturities is 2D for kernel methods
         maturities = np.asarray(maturities).reshape(-1)  # First ensure 1D        
         if self.type_regressors is None and self.estimator is None:
@@ -447,29 +517,87 @@ class CurveStripper(BaseEstimator, RegressorMixin):
         ])
         return float(np.sqrt(np.mean(second_deriv ** 2)))
 
-    def repricing_diagnostics(self, penalty: float = 1e-6) -> dict:
-        """True repricing error ||V - Cp|| (not the y_linear fit residual),
-        plus a curvature-penalized version for use as a hyperparameter search objective."""
-        check_is_fitted(self)
+    def _default_maturities_plus(self, horizon: float = 20.0) -> np.ndarray:
+        """Payment dates extended by `horizon` years at the same frequency."""
+        u = np.asarray(self.cashflow_dates_, dtype=float)
+        freq = u[0]
+        ext = np.arange(u[-1] + freq, u[-1] + horizon + freq / 2, freq)
+        return np.concatenate([u, ext])
 
-        payment_dates = self.cashflow_dates_
+    def _price_errors(self, p: np.ndarray) -> dict:
+        """Price residuals C p - V and par-rate errors (bp) for discount factors p at the payment dates."""
         C = self.cashflows_.cashflow_matrix
         V = np.ones(C.shape[0])
+        u = np.asarray(self.cashflow_dates_, dtype=float)
+        freq = u[0]
+        diff_prices = C @ p - V
+        n_dates = np.rint(np.asarray(self.maturities, dtype=float) / freq).astype(int)
+        annuity = np.array([freq * p[:k].sum() for k in n_dates])
+        # model par rate minus quoted par rate = -(C p - V) / annuity
+        par_err_bp = -diff_prices / annuity * 1e4
+        return {
+            "RMSE": float(np.sqrt(np.mean(diff_prices ** 2))),
+            "MAE": float(np.mean(np.abs(diff_prices))),
+            "price_residuals": diff_prices,
+            "par_rate_errors_bp": par_err_bp,
+            "max_abs_par_error_bp": float(np.max(np.abs(par_err_bp))),
+        }
+
+    def repricing_diagnostics(self, penalty: float = 1e-6,
+                              maturities_plus: Optional[np.ndarray] = None) -> dict:
+        """True repricing error ||V - Cp|| (not the y_linear fit residual),
+        plus a curvature-penalized version for use as a hyperparameter search objective.
+
+        Also reports how often the no-static-arbitrage projection had to change
+        the curve, and, when ``exact_repricing=True``, the same diagnostics for
+        the estimator's own curve (the prior) and the size of the correction.
+
+        Parameters
+        ----------
+        penalty : float
+            Weight of the forward-curvature term in ``penalized_RMSE``.
+        maturities_plus : array, optional
+            Grid used for the ``*_plus`` (interpolation + extrapolation) counts.
+            Defaults to the payment dates extended by 20 years.
+        """
+        check_is_fitted(self)
+
+        payment_dates = np.asarray(self.cashflow_dates_, dtype=float)
+        mats_plus = (self._default_maturities_plus() if maturities_plus is None
+                     else np.sort(np.asarray(maturities_plus, dtype=float)))
 
         curve_at_payments = self.predict(payment_dates)
+        curve_plus = self.predict(mats_plus)
         p = curve_at_payments.discount_factors
 
-        diff_prices = C @ p - V
-        rmse = float(np.sqrt(np.mean(diff_prices ** 2)))
-        mae = float(np.mean(np.abs(diff_prices)))
+        out = self._price_errors(p)
 
         fwd = curve_at_payments.forward_rates
         fwd_mats = payment_dates[-len(fwd):]  # length-agnostic: works whether forward_rates is len n or n-1
         curvature = self._second_derivative_penalty(fwd, fwd_mats)
 
-        return {
-            "RMSE": rmse,
-            "MAE": mae,
-            "fwd_curvature_penalty": curvature,
-            "penalized_RMSE": rmse + penalty * curvature
-        }    
+        out["fwd_curvature_penalty"] = curvature
+        out["penalized_RMSE"] = out["RMSE"] + penalty * curvature
+        out["n_arbitrage_violations"] = curve_at_payments.n_arbitrage_violations
+        out["n_arbitrage_violations_plus"] = curve_plus.n_arbitrage_violations
+        raw = curve_at_payments.discount_factors_raw
+        out["RMSE_raw"] = (out["RMSE"] if raw is None
+                           else self._price_errors(np.maximum(raw, 1e-12))["RMSE"])
+
+        if self.repricing_weights_ is not None:
+            prior = self._predict_prior(payment_dates)
+            prior_plus = self._predict_prior(mats_plus)
+            pe = self._price_errors(prior.discount_factors)
+            out["RMSE_prior"] = pe["RMSE"]
+            out["max_abs_par_error_bp_prior"] = pe["max_abs_par_error_bp"]
+            out["par_rate_errors_bp_prior"] = pe["par_rate_errors_bp"]
+            out["n_arbitrage_violations_prior"] = prior.n_arbitrage_violations
+            out["n_arbitrage_violations_prior_plus"] = prior_plus.n_arbitrage_violations
+            # size of the correction h = p / mu - 1, in the Wilson-kernel (RKHS) norm and pointwise
+            u = payment_dates
+            g = self._repricing_mu_u * self.repricing_weights_
+            W0 = smith_wilson_kernel(u, u, alpha=self.repricing_alpha, ufr=None)
+            out["correction_norm"] = float(np.sqrt(max(g @ W0 @ g, 0.0)))
+            h_plus = curve_plus.discount_factors_raw / prior_plus.discount_factors - 1.0
+            out["correction_max_abs"] = float(np.max(np.abs(h_plus)))
+        return out
